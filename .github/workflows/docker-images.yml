@@ -45,7 +45,7 @@ jobs:
         run: |
           if [ -z "$RUN_SHA" ]; then
             printf 'sha=%s\nref_type=%s\nref_name=%s\n' "$GITHUB_SHA" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME"
-          elif [[ "$RUN_BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          elif [[ "$RUN_BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             printf 'sha=%s\nref_type=tag\nref_name=%s\n' "$RUN_SHA" "$RUN_BRANCH"
           else
             printf 'sha=%s\nref_type=branch\nref_name=%s\n' "$RUN_SHA" "$RUN_BRANCH"
@@ -83,6 +83,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Work out the labels
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest
+        with:
+          images: ${{ matrix.image.image }}
+          labels: org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
       - name: Build the image
         id: build
         uses: docker/build-push-action@v7
@@ -91,6 +99,8 @@ jobs:
           file: ${{ matrix.image.file }}
           platforms: linux/${{ matrix.arch }}
           build-args: ${{ inputs.build-args }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           outputs: type=image,name=${{ matrix.image.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ matrix.image.image }}:buildcache-${{ matrix.arch }}
           cache-to: type=registry,ref=${{ matrix.image.image }}:buildcache-${{ matrix.arch }},mode=max
@@ -145,6 +155,7 @@ jobs:
           IS_MAIN: ${{ github.event_name == 'workflow_run' && needs.source.outputs.ref_name == github.event.repository.default_branch }}
           IS_BRANCH: ${{ github.event_name == 'workflow_dispatch' && needs.source.outputs.ref_type == 'branch' }}
           IS_RELEASE: ${{ needs.source.outputs.ref_type == 'tag' }}
+          IS_STABLE: ${{ needs.source.outputs.ref_type == 'tag' && !contains(needs.source.outputs.ref_name, '-') }}
           VERSION: ${{ needs.source.outputs.ref_name }}
         with:
           images: ${{ matrix.image.image }}
@@ -153,7 +164,7 @@ jobs:
             type=raw,value=${{ needs.source.outputs.sha }}
             type=raw,value=dev,enable=${{ env.IS_MAIN }}
             type=ref,event=branch,enable=${{ env.IS_BRANCH }}
-            type=raw,value=latest,enable=${{ env.IS_RELEASE }}
+            type=raw,value=latest,enable=${{ env.IS_STABLE }}
             type=semver,pattern=v{{version}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
             type=semver,pattern=v{{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
             type=semver,pattern=v{{major}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
@@ -162,12 +173,17 @@ jobs:
         env:
           IMAGE: ${{ matrix.image.image }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ needs.source.outputs.sha }}
         with:
           timeout_minutes: 10
           max_attempts: 3
           shell: bash
           command: |
-            arguments=()
+            arguments=(
+              --annotation "index:org.opencontainers.image.source=$SOURCE"
+              --annotation "index:org.opencontainers.image.revision=$REVISION"
+            )
             for tag in $TAGS; do
               arguments+=(-t "$tag")
             done

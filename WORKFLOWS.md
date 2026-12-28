@@ -76,8 +76,9 @@ what it changed.
 Builds and publishes images after a green verify run of a push to the default branch or of a version tag, and on
 request for a branch. Each image and architecture builds on a native runner and pushes by digest, with a registry
 layer cache per image and architecture. One manifest list per image then carries the commit, `dev` on the default
-branch, the branch name on request, and `latest` with `vX.Y.Z`, `vX.Y` and `vX` on a release. Architectures are
-`amd64` and `arm64`.
+branch, the branch name on request, and `latest` with `vX.Y.Z`, `vX.Y` and `vX` on a release; a pre-release such as
+`v1.2.0-rc.1` gets only its own version tag. Every image carries the OCI labels of its repository and commit, which
+also links a new package on ghcr.io to the repository. Architectures are `amd64` and `arm64`.
 
 ```yaml
 on:
