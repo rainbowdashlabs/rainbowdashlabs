@@ -90,7 +90,12 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest
         with:
           images: ${{ matrix.image.image }}
-          labels: org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.source.outputs.ref_name }}
+          annotations: |
+            org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.source.outputs.ref_name }}
       - name: Build the image
         id: build
         uses: docker/build-push-action@v7
