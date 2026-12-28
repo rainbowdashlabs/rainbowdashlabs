@@ -110,6 +110,7 @@ commit message with `[modify patch]` sets the first rule aside on purpose.
     uses: rainbowdashlabs/rainbowdashlabs/.github/workflows/migration-rules.yml@v1
     with:
       patches: src/main/resources/database/postgresql/**/patch_*.sql
+      protected: src/main/resources/database/postgresql/**/setup.sql
       version-file: src/main/resources/database/version
 ```
 

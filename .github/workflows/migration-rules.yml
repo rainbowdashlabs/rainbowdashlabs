@@ -7,6 +7,12 @@ on:
         description: Glob of the migration files, e.g. src/main/resources/database/postgresql/**/patch_*.sql.
         type: string
         required: true
+      protected:
+        description: >-
+          Further files that may not change once they exist on the target branch but are no migrations themselves,
+          one glob per line, e.g. the setup script.
+        type: string
+        default: ""
       version-file:
         description: The file that holds the database version, shown in the failure messages.
         type: string
@@ -29,11 +35,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
           PATCHES: ${{ inputs.patches }}
+          PROTECTED: ${{ inputs.protected }}
           VERSION_FILE: ${{ inputs.version-file }}
         run: |
           base=$(git merge-base "$BASE_SHA" HEAD)
           target="origin/${BASE_REF#refs/heads/}"
-          touched=$(git diff --no-renames --name-only --diff-filter=MD "$base" HEAD -- "$PATCHES" |
+          mapfile -t specs < <(printf '%s\n%s\n' "$PATCHES" "$PROTECTED" | sed '/^[[:space:]]*$/d')
+          touched=$(git diff --no-renames --name-only --diff-filter=MD "$base" HEAD -- "${specs[@]}" |
             while read -r path; do
               if git cat-file -e "$target:$path" 2> /dev/null; then echo "$path"; fi
             done)
