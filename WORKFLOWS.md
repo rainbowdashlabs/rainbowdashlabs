@@ -102,8 +102,9 @@ jobs:
 ## migration-rules.yml
 
 On a pull request or in a merge queue, fails when a migration that already exists on the target branch was changed,
-renamed or removed, since a database that ran it never runs it again, and when more than one migration is added. A
-commit message with `[modify patch]` sets the first rule aside on purpose.
+renamed or removed, since a database that ran it never runs it again, and when more than one migration is added. The
+files given as `protected`, such as the setup script, are held to the first rule as well. A commit message with
+`[modify patch]` sets that rule aside on purpose.
 
 ```yaml
   migrations:
@@ -117,8 +118,8 @@ commit message with `[modify patch]` sets the first rule aside on purpose.
 ## pr-labels.yml
 
 Labels a pull request by its branch and the files it changes, as the caller's `.github/labeler.yml` defines, and
-removes labels it set that no longer apply. Called from a `pull_request_target` workflow, which reads only metadata
-and never runs the pull request's code.
+removes labels it set that no longer apply. Labels that do not exist yet are created, which needs `issues: write`.
+Called from a `pull_request_target` workflow, which reads only metadata and never runs the pull request's code.
 
 ```yaml
 on:
@@ -130,5 +131,6 @@ jobs:
     uses: rainbowdashlabs/rainbowdashlabs/.github/workflows/pr-labels.yml@v1
     permissions:
       contents: read
+      issues: write
       pull-requests: write
 ```

@@ -51,7 +51,7 @@ jobs:
             exit 0
           fi
 
-          echo "These migrations already exist and were changed or removed:"
+          echo "These files already exist and were changed or removed:"
           printf '%s\n' "$touched" | sed 's/^/  /'
           echo
 
@@ -60,7 +60,7 @@ jobs:
             exit 0
           fi
 
-          echo "A database that has applied a migration never runs it again, so a change to one reaches new"
+          echo "A database that has applied a migration never runs it again, so a change to one of these files reaches new"
           echo "databases only. Restore the file and add a new migration instead${VERSION_FILE:+, raising $VERSION_FILE to match}."
           echo
           echo "When the change is the point, put [modify patch] in a commit message on this branch."
