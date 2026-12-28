@@ -1,0 +1,189 @@
+name: Docker images
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: >-
+          The images as a JSON list of objects with `name`, `file` (the Dockerfile) and `image` (the registry name),
+          e.g. [{"name": "backend", "file": "Dockerfile", "image": "ghcr.io/owner/app"}].
+        type: string
+        required: true
+      architectures:
+        description: The architectures as a JSON list of `amd64` and `arm64`, each built on a native runner.
+        type: string
+        default: '["amd64", "arm64"]'
+      build-args:
+        description: Build arguments, one KEY=value per line.
+        type: string
+        default: ""
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Source
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      ref_type: ${{ steps.source.outputs.ref_type }}
+      ref_name: ${{ steps.source.outputs.ref_name }}
+    steps:
+      - id: source
+        env:
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          if [ -z "$RUN_SHA" ]; then
+            printf 'sha=%s\nref_type=%s\nref_name=%s\n' "$GITHUB_SHA" "$GITHUB_REF_TYPE" "$GITHUB_REF_NAME"
+          elif [[ "$RUN_BRANCH" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'sha=%s\nref_type=tag\nref_name=%s\n' "$RUN_SHA" "$RUN_BRANCH"
+          else
+            printf 'sha=%s\nref_type=branch\nref_name=%s\n' "$RUN_SHA" "$RUN_BRANCH"
+          fi >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.image.name }} (${{ matrix.arch }})
+    needs: source
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+        arch: ${{ fromJSON(inputs.architectures) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.image.file }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: ${{ inputs.build-args }}
+          outputs: type=image,name=${{ matrix.image.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ matrix.image.image }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ matrix.image.image }}:buildcache-${{ matrix.arch }},mode=max
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s' "$ARCH" > "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.image.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.image.name }}
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: digests-*
+      - name: Collect the digests of this image
+        env:
+          NAME: ${{ matrix.image.name }}
+          ARCHITECTURES: ${{ inputs.architectures }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          for arch in $(jq -r '.[]' <<< "$ARCHITECTURES"); do
+            cp "$RUNNER_TEMP/artifacts/digests-$NAME-$arch"/* "$RUNNER_TEMP/digests/"
+          done
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Work out the tags
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          IS_MAIN: ${{ github.event_name == 'workflow_run' && needs.source.outputs.ref_name == github.event.repository.default_branch }}
+          IS_BRANCH: ${{ github.event_name == 'workflow_dispatch' && needs.source.outputs.ref_type == 'branch' }}
+          IS_RELEASE: ${{ needs.source.outputs.ref_type == 'tag' }}
+          VERSION: ${{ needs.source.outputs.ref_name }}
+        with:
+          images: ${{ matrix.image.image }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.source.outputs.sha }}
+            type=raw,value=dev,enable=${{ env.IS_MAIN }}
+            type=ref,event=branch,enable=${{ env.IS_BRANCH }}
+            type=raw,value=latest,enable=${{ env.IS_RELEASE }}
+            type=semver,pattern=v{{version}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
+            type=semver,pattern=v{{major}},value=${{ env.VERSION }},enable=${{ env.IS_RELEASE }}
+      - name: Create the manifest list
+        uses: nick-fields/retry@v4
+        env:
+          IMAGE: ${{ matrix.image.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          shell: bash
+          command: |
+            arguments=()
+            for tag in $TAGS; do
+              arguments+=(-t "$tag")
+            done
+            for digest in "$RUNNER_TEMP"/digests/*; do
+              arguments+=("$IMAGE@sha256:$(basename "$digest")")
+            done
+            docker buildx imagetools create "${arguments[@]}"
+      - name: Check every architecture is there
+        env:
+          IMAGE: ${{ matrix.image.image }}
+          COMMIT_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          published=$(docker buildx imagetools inspect "$IMAGE:$COMMIT_SHA")
+          echo "$published"
+          for digest in "$RUNNER_TEMP"/digests/*; do
+            arch=$(cat "$digest")
+            echo "$published" | grep -q "Platform:.*linux/$arch" \
+              || { echo "::error::$IMAGE:$COMMIT_SHA carries no linux/$arch image."; exit 1; }
+          done

@@ -1,0 +1,159 @@
+name: Node verify
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: The Node version.
+        type: string
+        default: "24"
+      directory:
+        description: The directory that holds package.json and package-lock.json. Commands run from the repository root.
+        type: string
+        default: "."
+      install-command:
+        description: Installs exactly what the lock file holds. Empty runs npm ci in the directory.
+        type: string
+        default: ""
+      lint-command:
+        description: Runs the linters. Empty skips the step.
+        type: string
+        default: ""
+      typecheck-command:
+        description: Runs the type check. Empty skips the step.
+        type: string
+        default: ""
+      build-command:
+        description: Builds for production.
+        type: string
+        required: true
+      build-output:
+        description: >-
+          The build output, relative to the directory, e.g. .output. Kept as the artifact `<artifact-prefix>node-build`,
+          a `build-output.tar.gz` that unpacks inside the directory. Empty keeps nothing and skips the browser tests.
+        type: string
+        default: ""
+      test-command:
+        description: Runs the unit tests. Empty skips the job.
+        type: string
+        default: ""
+      e2e-install-command:
+        description: Installs what the browser tests need, e.g. the Playwright browsers.
+        type: string
+        default: ""
+      e2e-command:
+        description: Runs the browser tests against the kept build output; needs build-output. Empty skips the job.
+        type: string
+        default: ""
+      e2e-report:
+        description: The browser test report, relative to the repository root, kept after every run.
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Put in front of the names of the artifacts this workflow keeps, for a caller that calls it more than once.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          check-latest: true
+          cache: npm
+          cache-dependency-path: ${{ inputs.directory }}/package-lock.json
+      - name: Install the dependencies
+        run: ${{ inputs.install-command || format('npm ci --prefix {0}', inputs.directory) }}
+      - name: Lint
+        if: inputs.lint-command != ''
+        run: ${{ inputs.lint-command }}
+      - name: Type check
+        if: inputs.typecheck-command != ''
+        run: ${{ inputs.typecheck-command }}
+      - name: Build
+        run: ${{ inputs.build-command }}
+      - name: Pack the build output
+        if: inputs.build-output != ''
+        working-directory: ${{ inputs.directory }}
+        env:
+          OUTPUT: ${{ inputs.build-output }}
+        run: tar czf "$RUNNER_TEMP/build-output.tar.gz" "$OUTPUT"
+      - if: inputs.build-output != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-prefix }}node-build
+          path: ${{ runner.temp }}/build-output.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: Tests
+    if: inputs.test-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          check-latest: true
+          cache: npm
+          cache-dependency-path: ${{ inputs.directory }}/package-lock.json
+      - name: Install the dependencies
+        run: ${{ inputs.install-command || format('npm ci --prefix {0}', inputs.directory) }}
+      - name: Test
+        run: ${{ inputs.test-command }}
+
+  e2e:
+    name: Browser Tests
+    if: inputs.e2e-command != '' && inputs.build-output != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          check-latest: true
+          cache: npm
+          cache-dependency-path: ${{ inputs.directory }}/package-lock.json
+      - name: Install the dependencies
+        run: ${{ inputs.install-command || format('npm ci --prefix {0}', inputs.directory) }}
+      - name: Install the browser test tools
+        if: inputs.e2e-install-command != ''
+        run: ${{ inputs.e2e-install-command }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact-prefix }}node-build
+          path: ${{ runner.temp }}
+      - name: Unpack the build output
+        working-directory: ${{ inputs.directory }}
+        run: tar xzf "$RUNNER_TEMP/build-output.tar.gz"
+      - name: Run the browser tests
+        run: ${{ inputs.e2e-command }}
+      - if: always() && inputs.e2e-report != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-prefix }}browser-test-report
+          path: ${{ inputs.e2e-report }}
+          if-no-files-found: ignore
+
+  complete:
+    name: Complete
+    if: always()
+    needs: [build, test, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that no job failed
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo "Build ${{ needs.build.result }}, tests ${{ needs.test.result }}, browser tests ${{ needs.e2e.result }}"
+          [ "$FAILED" = "false" ]

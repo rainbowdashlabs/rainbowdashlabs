@@ -1,0 +1,208 @@
+name: Java verify
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: The JDK version, installed as Temurin.
+        type: string
+        default: "25"
+      build-command:
+        description: Compiles and packages, without the tests.
+        type: string
+        required: true
+      format-command:
+        description: Checks the formatting. Empty skips the job.
+        type: string
+        default: ""
+      nulls-command:
+        description: Checks null use, e.g. with SpotBugs. Empty skips the job.
+        type: string
+        default: ""
+      nulls-report:
+        description: The report the null check writes, kept when it fails.
+        type: string
+        default: build/reports/spotbugs/
+      javadoc-command:
+        description: Builds the javadoc. Empty skips the job.
+        type: string
+        default: ""
+      test-command:
+        description: Runs the tests.
+        type: string
+        required: true
+      test-images:
+        description: >-
+          Container images the tests start, one per line, by tag (e.g. postgres:17; a digest reference loads back
+          untagged). They are pulled once a month and loaded from the Actions cache.
+        type: string
+        default: ""
+      test-results:
+        description: The test results, kept when the tests fail.
+        type: string
+        default: build/test-results/
+      test-timeout:
+        description: Minutes after which a wedged test job is stopped.
+        type: number
+        default: 30
+      artifact-name:
+        description: Name under which the build output is kept for later jobs; needs artifact-path. Empty keeps nothing.
+        type: string
+        default: ""
+      artifact-path:
+        description: The build output to keep, e.g. build/libs/.
+        type: string
+        default: ""
+      artifact-prefix:
+        description: Put in front of the names of the reports this workflow keeps, for a caller that calls it more than once.
+        type: string
+        default: ""
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: gradle/actions/wrapper-validation@v6
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ${{ inputs.build-command }}
+      - if: inputs.artifact-name != '' && inputs.artifact-path != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.artifact-path }}
+          if-no-files-found: error
+          retention-days: 3
+
+  format:
+    name: Formatting
+    if: inputs.format-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ${{ inputs.format-command }}
+
+  nulls:
+    name: Null Use
+    if: inputs.nulls-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ${{ inputs.nulls-command }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-prefix }}null-report
+          path: ${{ inputs.nulls-report }}
+
+  javadoc:
+    name: Javadoc
+    if: inputs.javadoc-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v6
+      - run: ${{ inputs.javadoc-command }}
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.test-timeout }}
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+      - name: Compute the image cache key
+        if: inputs.test-images != ''
+        id: images
+        env:
+          IMAGES: ${{ inputs.test-images }}
+        run: |
+          list=$(printf '%s\n' "$IMAGES" | sed '/^[[:space:]]*$/d' | sort)
+          printf 'key=ci-images-%s-%s-%s\n' "$RUNNER_OS" "$(date -u +%Y-%m)" "$(printf '%s' "$list" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore the images
+        if: inputs.test-images != ''
+        id: images-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/ci-images.tar
+          key: ${{ steps.images.outputs.key }}
+      - name: Load the images
+        if: steps.images-cache.outputs.cache-hit == 'true'
+        run: docker load -i ~/ci-images.tar
+      - name: Pull the images
+        if: inputs.test-images != '' && steps.images-cache.outputs.cache-hit != 'true'
+        env:
+          IMAGES: ${{ inputs.test-images }}
+        run: |
+          mapfile -t images < <(printf '%s\n' "$IMAGES" | sed '/^[[:space:]]*$/d')
+          for image in "${images[@]}"; do docker pull "$image"; done
+          docker save -o ~/ci-images.tar "${images[@]}"
+      - name: Keep the images
+        if: inputs.test-images != '' && steps.images-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/ci-images.tar
+          key: ${{ steps.images.outputs.key }}
+      - run: ${{ inputs.test-command }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-prefix }}test-results
+          path: ${{ inputs.test-results }}
+
+  complete:
+    name: Complete
+    if: always()
+    needs: [build, format, nulls, javadoc, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that no job failed
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo "Build ${{ needs.build.result }}, formatting ${{ needs.format.result }}, null use ${{ needs.nulls.result }}, javadoc ${{ needs.javadoc.result }}, tests ${{ needs.tests.result }}"
+          [ "$FAILED" = "false" ]
