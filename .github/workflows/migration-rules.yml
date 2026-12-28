@@ -1,0 +1,89 @@
+name: Migration rules
+
+on:
+  workflow_call:
+    inputs:
+      patches:
+        description: Glob of the migration files, e.g. src/main/resources/database/postgresql/**/patch_*.sql.
+        type: string
+        required: true
+      protected:
+        description: >-
+          Further files that may not change once they exist on the target branch but are no migrations themselves,
+          one glob per line, e.g. the setup script.
+        type: string
+        default: ""
+      version-file:
+        description: The file that holds the database version, shown in the failure messages.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check that no existing migration was changed
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
+          PATCHES: ${{ inputs.patches }}
+          PROTECTED: ${{ inputs.protected }}
+          VERSION_FILE: ${{ inputs.version-file }}
+        run: |
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          target="origin/${BASE_REF#refs/heads/}"
+          mapfile -t specs < <(printf '%s\n%s\n' "$PATCHES" "$PROTECTED" | sed '/^[[:space:]]*$/d')
+          touched=$(git diff --no-renames --name-only --diff-filter=MD "$base" HEAD -- "${specs[@]}" |
+            while read -r path; do
+              if git cat-file -e "$target:$path" 2> /dev/null; then echo "$path"; fi
+            done)
+
+          if [ -z "$touched" ]; then
+            echo "No existing migration was changed."
+            exit 0
+          fi
+
+          echo "These files already exist and were changed or removed:"
+          printf '%s\n' "$touched" | sed 's/^/  /'
+          echo
+
+          if git log "$base..HEAD" --format=%B | grep -qiF '[modify patch]'; then
+            echo "Acknowledged by [modify patch] in a commit on this branch."
+            exit 0
+          fi
+
+          echo "A database that has applied a migration never runs it again, so a change to one of these files reaches new"
+          echo "databases only. Restore the file and add a new migration instead${VERSION_FILE:+, raising $VERSION_FILE to match}."
+          echo
+          echo "When the change is the point, put [modify patch] in a commit message on this branch."
+          exit 1
+      - name: Check that at most one migration is added
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PATCHES: ${{ inputs.patches }}
+          VERSION_FILE: ${{ inputs.version-file }}
+        run: |
+          base=$(git merge-base "$BASE_SHA" HEAD)
+          added=$(git diff --no-renames --name-only --diff-filter=A "$base" HEAD -- "$PATCHES")
+          count=$(printf '%s' "$added" | grep -c . || true)
+
+          if [ "$count" -le 1 ]; then
+            echo "This change adds $count migration(s)."
+            exit 0
+          fi
+
+          echo "This change adds $count migrations:"
+          printf '%s\n' "$added" | sed 's/^/  /'
+          echo
+          echo "None of them has been applied anywhere, so they can be one file. Merge their statements into"
+          echo "the lowest-numbered one and delete the rest${VERSION_FILE:+, setting $VERSION_FILE to that number}."
+          exit 1
